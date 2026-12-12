@@ -67,6 +67,7 @@ uniform uint u_grain_seed;
 uniform float u_grain_amp;
 uniform int u_bt2020;
 uniform int u_full_range;
+uniform int u_semiplanar;
 out vec4 o;
 
 const ivec2 OFF_K0[8] = ivec2[8](
@@ -180,8 +181,14 @@ void main() {
         }
     } else {
         y = texture(u_y, v_uv).r;
-        u = texture(u_u, v_uv).r - 0.5;
-        v = texture(u_v, v_uv).r - 0.5;
+        if (u_semiplanar != 0) {
+            vec2 uv = texture(u_u, v_uv).rg;
+            u = uv.x - 0.5;
+            v = uv.y - 0.5;
+        } else {
+            u = texture(u_u, v_uv).r - 0.5;
+            v = texture(u_v, v_uv).r - 0.5;
+        }
     }
     if (u_grain_amp > 0.0) {
         y = clamp(y + gpu_grain(yp, y), 0.0, 1.0);
@@ -227,6 +234,8 @@ uniform uint u_grain_seed;
 uniform float u_grain_amp;
 uniform int u_bt2020;
 uniform int u_full_range;
+uniform int u_semiplanar;
+uniform int u_sample_shift;
 out vec4 o;
 
 const ivec2 OFF_K0[8] = ivec2[8](
@@ -326,6 +335,18 @@ float sample_bilinear(usampler2D tex, vec2 uv, ivec2 sz) {
     return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y) / u_max_val;
 }
 
+vec2 sample_bilinear_uv(usampler2D tex, vec2 uv, ivec2 sz, uint sh) {
+    vec2 fc = uv * vec2(sz) - 0.5;
+    ivec2 p0 = clamp(ivec2(floor(fc)), ivec2(0), sz - 1);
+    ivec2 p1 = min(p0 + 1, sz - 1);
+    vec2 f = clamp(fract(fc), 0.0, 1.0);
+    vec2 s00 = vec2(texelFetch(tex, p0, 0).rg >> uvec2(sh));
+    vec2 s10 = vec2(texelFetch(tex, ivec2(p1.x, p0.y), 0).rg >> uvec2(sh));
+    vec2 s01 = vec2(texelFetch(tex, ivec2(p0.x, p1.y), 0).rg >> uvec2(sh));
+    vec2 s11 = vec2(texelFetch(tex, p1, 0).rg >> uvec2(sh));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y) / u_max_val;
+}
+
 float gpu_grain(ivec2 p, float y) {
     uint h = uint(p.x) * 374761393u + uint(p.y) * 668265263u + u_grain_seed * 1442695041u;
     h = (h ^ (h >> 13)) * 1274126177u;
@@ -353,9 +374,16 @@ void main() {
             v = sample_bilinear(u_v, v_uv, u_uv_size) - 0.5;
         }
     } else {
-        y = float(texelFetch(u_y, yp, 0).r) / u_max_val;
-        u = sample_bilinear(u_u, v_uv, u_uv_size) - 0.5;
-        v = sample_bilinear(u_v, v_uv, u_uv_size) - 0.5;
+        uint sh = uint(max(u_sample_shift, 0));
+        y = float(texelFetch(u_y, yp, 0).r >> sh) / u_max_val;
+        if (u_semiplanar != 0) {
+            vec2 uv = sample_bilinear_uv(u_u, v_uv, u_uv_size, sh);
+            u = uv.x - 0.5;
+            v = uv.y - 0.5;
+        } else {
+            u = sample_bilinear(u_u, v_uv, u_uv_size) - 0.5;
+            v = sample_bilinear(u_v, v_uv, u_uv_size) - 0.5;
+        }
     }
     if (u_grain_amp > 0.0) {
         y = clamp(y + gpu_grain(yp, y), 0.0, 1.0);
@@ -407,6 +435,7 @@ pub struct VideoPass {
     yuv8_u_grain_amp: Option<glow::UniformLocation>,
     yuv8_u_bt2020: Option<glow::UniformLocation>,
     yuv8_u_full: Option<glow::UniformLocation>,
+    yuv8_u_semiplanar: Option<glow::UniformLocation>,
 
     yuv10_prog: glow::Program,
     yuv10_u_rect: Option<glow::UniformLocation>,
@@ -420,6 +449,8 @@ pub struct VideoPass {
     yuv10_u_grain_amp: Option<glow::UniformLocation>,
     yuv10_u_bt2020: Option<glow::UniformLocation>,
     yuv10_u_full: Option<glow::UniformLocation>,
+    yuv10_u_semiplanar: Option<glow::UniformLocation>,
+    yuv10_u_sample_shift: Option<glow::UniformLocation>,
 
     yuv_tex: [glow::Texture; 3],
     cdef_tex: [glow::Texture; 2], // [0]=Y meta RGBA8UI, [1]=UV meta RGBA8UI
@@ -430,6 +461,8 @@ pub struct VideoPass {
     yuv_y_size: (u32, u32),
     yuv_uv_size: (u32, u32),
     yuv_bpc: u8,
+    yuv_semiplanar: bool,
+    yuv_sample_shift: i32,
     yuv_bt2020: bool,
     yuv_full_range: bool,
 
@@ -527,6 +560,7 @@ impl VideoPass {
                 yuv8_u_grain_amp: gl.get_uniform_location(yuv8_prog, "u_grain_amp"),
                 yuv8_u_bt2020: gl.get_uniform_location(yuv8_prog, "u_bt2020"),
                 yuv8_u_full: gl.get_uniform_location(yuv8_prog, "u_full_range"),
+                yuv8_u_semiplanar: gl.get_uniform_location(yuv8_prog, "u_semiplanar"),
                 yuv8_prog,
                 yuv10_u_rect: gl.get_uniform_location(yuv10_prog, "u_rect"),
                 yuv10_u_screen: gl.get_uniform_location(yuv10_prog, "u_screen"),
@@ -539,6 +573,8 @@ impl VideoPass {
                 yuv10_u_grain_amp: gl.get_uniform_location(yuv10_prog, "u_grain_amp"),
                 yuv10_u_bt2020: gl.get_uniform_location(yuv10_prog, "u_bt2020"),
                 yuv10_u_full: gl.get_uniform_location(yuv10_prog, "u_full_range"),
+                yuv10_u_semiplanar: gl.get_uniform_location(yuv10_prog, "u_semiplanar"),
+                yuv10_u_sample_shift: gl.get_uniform_location(yuv10_prog, "u_sample_shift"),
                 yuv10_prog,
                 yuv_tex,
                 cdef_tex,
@@ -549,6 +585,8 @@ impl VideoPass {
                 yuv_y_size: (0, 0),
                 yuv_uv_size: (0, 0),
                 yuv_bpc: 0,
+                yuv_semiplanar: false,
+                yuv_sample_shift: 0,
                 yuv_bt2020: false,
                 yuv_full_range: false,
                 vao,
@@ -615,7 +653,7 @@ impl VideoPass {
             return;
         }
         let is_high_bpc = bpc > 8;
-        let realloc = self.yuv_y_size != y_size || self.yuv_uv_size != uv_size || self.yuv_bpc != bpc;
+        let realloc = self.yuv_y_size != y_size || self.yuv_uv_size != uv_size || self.yuv_bpc != bpc || self.yuv_semiplanar;
         let (internal_fmt, fmt, ty, filter, align) = if is_high_bpc {
             (glow::R16UI as i32, glow::RED_INTEGER, glow::UNSIGNED_SHORT, glow::NEAREST as i32, 2)
         } else {
@@ -629,39 +667,20 @@ impl VideoPass {
         ];
 
         unsafe {
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, align);
             for (idx, (pw, ph), stride_px, data) in planes {
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_tex[idx]));
-                if realloc {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
-                }
-                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride_px);
-                if realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        internal_fmt,
-                        pw as i32,
-                        ph as i32,
-                        0,
-                        fmt,
-                        ty,
-                        glow::PixelUnpackData::Slice(Some(data)),
-                    );
-                } else {
-                    gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        pw as i32,
-                        ph as i32,
-                        fmt,
-                        ty,
-                        glow::PixelUnpackData::Slice(Some(data)),
-                    );
-                }
+                upload_plane_tex(
+                    gl,
+                    self.yuv_tex[idx],
+                    (pw, ph),
+                    stride_px,
+                    align,
+                    internal_fmt,
+                    fmt,
+                    ty,
+                    filter,
+                    realloc,
+                    data,
+                );
             }
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
 
@@ -713,10 +732,77 @@ impl VideoPass {
         self.yuv_y_size = y_size;
         self.yuv_uv_size = uv_size;
         self.yuv_bpc = bpc;
+        self.yuv_semiplanar = false;
+        self.yuv_sample_shift = 0;
         self.yuv_bt2020 = bt2020;
         self.yuv_full_range = full_range;
         self.yuv_grain_seed = grain.0;
         self.yuv_grain_amp = grain.1;
+    }
+
+    /// Direct upload of semi-planar `NV12` (`bpc=8`, `R8` + `RG8`) or `P010LE` (`bpc=10`,
+    /// `R16UI` + `RG16UI` upper-10-bit `>> 6`) frames (e.g. D3D11VA hardware decoder output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_nv12_p010(
+        &mut self,
+        gl: &glow::Context,
+        y_size: (u32, u32),
+        uv_size: (u32, u32),
+        bpc: u8,
+        y_stride_px: i32,
+        uv_stride_px: i32,
+        y_bytes: &[u8],
+        uv_bytes: &[u8],
+        bt2020: bool,
+        full_range: bool,
+    ) {
+        if y_size.0 == 0 || y_size.1 == 0 || uv_size.0 == 0 || uv_size.1 == 0 {
+            return;
+        }
+        let is_p010 = bpc > 8;
+        let realloc = self.yuv_y_size != y_size || self.yuv_uv_size != uv_size || self.yuv_bpc != bpc || !self.yuv_semiplanar;
+        let (y_ifmt, y_fmt, uv_ifmt, uv_fmt, ty, filter, y_align, uv_align) = if is_p010 {
+            (
+                glow::R16UI as i32,
+                glow::RED_INTEGER,
+                glow::RG16UI as i32,
+                glow::RG_INTEGER,
+                glow::UNSIGNED_SHORT,
+                glow::NEAREST as i32,
+                2,
+                4,
+            )
+        } else {
+            (
+                glow::R8 as i32,
+                glow::RED,
+                glow::RG8 as i32,
+                glow::RG,
+                glow::UNSIGNED_BYTE,
+                glow::LINEAR as i32,
+                1,
+                2,
+            )
+        };
+
+        unsafe {
+            upload_plane_tex(gl, self.yuv_tex[0], y_size, y_stride_px, y_align, y_ifmt, y_fmt, ty, filter, realloc, y_bytes);
+            upload_plane_tex(gl, self.yuv_tex[1], uv_size, uv_stride_px, uv_align, uv_ifmt, uv_fmt, ty, filter, realloc, uv_bytes);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+
+        self.yuv_y_size = y_size;
+        self.yuv_uv_size = uv_size;
+        self.yuv_bpc = bpc;
+        self.yuv_semiplanar = true;
+        self.yuv_sample_shift = if is_p010 { 6 } else { 0 };
+        self.yuv_bt2020 = bt2020;
+        self.yuv_full_range = full_range;
+        self.yuv_apply_cdef = false;
+        self.yuv_grain_seed = 0;
+        self.yuv_grain_amp = 0.0;
     }
 
     pub fn clear_yuv(&mut self) {
@@ -726,6 +812,8 @@ impl VideoPass {
         self.yuv_apply_cdef = false;
         self.yuv_grain_amp = 0.0;
         self.yuv_bpc = 0;
+        self.yuv_semiplanar = false;
+        self.yuv_sample_shift = 0;
     }
 
     pub fn has_yuv(&self) -> bool {
@@ -744,8 +832,10 @@ impl VideoPass {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_tex[0]));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_tex[1]));
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_tex[2]));
+            if !self.yuv_semiplanar {
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_tex[2]));
+            }
             if self.yuv_apply_cdef {
                 gl.active_texture(glow::TEXTURE3);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.cdef_tex[0]));
@@ -768,6 +858,8 @@ impl VideoPass {
                 gl.uniform_1_f32(self.yuv10_u_grain_amp.as_ref(), self.yuv_grain_amp);
                 gl.uniform_1_i32(self.yuv10_u_bt2020.as_ref(), i32::from(self.yuv_bt2020));
                 gl.uniform_1_i32(self.yuv10_u_full.as_ref(), i32::from(self.yuv_full_range));
+                gl.uniform_1_i32(self.yuv10_u_semiplanar.as_ref(), i32::from(self.yuv_semiplanar));
+                gl.uniform_1_i32(self.yuv10_u_sample_shift.as_ref(), self.yuv_sample_shift);
             } else {
                 gl.use_program(Some(self.yuv8_prog));
                 gl.uniform_4_f32(self.yuv8_u_rect.as_ref(), rect.0, rect.1, rect.2, rect.3);
@@ -779,6 +871,7 @@ impl VideoPass {
                 gl.uniform_1_f32(self.yuv8_u_grain_amp.as_ref(), self.yuv_grain_amp);
                 gl.uniform_1_i32(self.yuv8_u_bt2020.as_ref(), i32::from(self.yuv_bt2020));
                 gl.uniform_1_i32(self.yuv8_u_full.as_ref(), i32::from(self.yuv_full_range));
+                gl.uniform_1_i32(self.yuv8_u_semiplanar.as_ref(), i32::from(self.yuv_semiplanar));
             }
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             if self.yuv_apply_cdef {
@@ -787,8 +880,10 @@ impl VideoPass {
                 gl.active_texture(glow::TEXTURE3);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            if !self.yuv_semiplanar {
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -873,6 +968,53 @@ impl VideoPass {
                 gl.delete_texture(t);
             }
             gl.delete_vertex_array(self.vao);
+        }
+    }
+}
+
+unsafe fn upload_plane_tex(
+    gl: &glow::Context,
+    tex: glow::Texture,
+    size: (u32, u32),
+    stride_px: i32,
+    align: i32,
+    internal_fmt: i32,
+    fmt: u32,
+    ty: u32,
+    filter: i32,
+    realloc: bool,
+    data: &[u8],
+) {
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, align);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride_px);
+        if realloc {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                internal_fmt,
+                size.0 as i32,
+                size.1 as i32,
+                0,
+                fmt,
+                ty,
+                glow::PixelUnpackData::Slice(Some(data)),
+            );
+        } else {
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                size.0 as i32,
+                size.1 as i32,
+                fmt,
+                ty,
+                glow::PixelUnpackData::Slice(Some(data)),
+            );
         }
     }
 }
