@@ -217,10 +217,11 @@ void main() {{
 }
 
 unsafe fn compile_compute(gl: &glow::Context, src: &str) -> Result<glow::Program, String> {
+    let src = crate::adapt_glsl(gl, src);
     unsafe {
         let prog = gl.create_program()?;
         let sh = gl.create_shader(glow::COMPUTE_SHADER)?;
-        gl.shader_source(sh, src);
+        gl.shader_source(sh, &src);
         gl.compile_shader(sh);
         if !gl.get_shader_compile_status(sh) {
             let log = gl.get_shader_info_log(sh);
@@ -288,8 +289,12 @@ impl Spatial {
     /// not compile there.
     pub fn new(gl: &glow::Context, kind: SpatialKind) -> Result<Spatial, String> {
         let v = gl.version();
-        if v.major < 3 || (v.major == 3 && v.minor < 1) {
-            return Err(format!("needs OpenGL ES 3.1, this phone has {}.{}", v.major, v.minor));
+        if crate::is_gles(gl) {
+            if v.major < 3 || (v.major == 3 && v.minor < 1) {
+                return Err(format!("needs OpenGL ES 3.1, this phone has {}.{}", v.major, v.minor));
+            }
+        } else if v.major < 4 || (v.major == 4 && v.minor < 3) {
+            return Err(format!("needs OpenGL 4.3, this computer has {}.{}", v.major, v.minor));
         }
         unsafe {
             let passes = match kind {

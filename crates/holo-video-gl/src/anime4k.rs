@@ -213,7 +213,7 @@ pub enum Source<'a> {
 
 /// The two copy programs, one per kind of source.
 pub(crate) struct Copier {
-    oes: glow::Program,
+    oes: Option<glow::Program>,
     oes_u_st: Option<glow::UniformLocation>,
     tex: glow::Program,
 }
@@ -221,9 +221,13 @@ pub(crate) struct Copier {
 impl Copier {
     pub(crate) unsafe fn new(gl: &glow::Context) -> Result<Copier, String> {
         unsafe {
-            let oes = compile(gl, COPY_VS, COPY_FS)?;
+            let oes = if crate::has_oes_external(gl) {
+                Some(compile(gl, COPY_VS, COPY_FS)?)
+            } else {
+                None
+            };
             let tex = compile(gl, COPY2D_VS, COPY2D_FS)?;
-            Ok(Copier { oes_u_st: gl.get_uniform_location(oes, "u_st"), oes, tex })
+            Ok(Copier { oes_u_st: oes.and_then(|p| gl.get_uniform_location(p, "u_st")), oes, tex })
         }
     }
 
@@ -233,7 +237,8 @@ impl Copier {
             gl.active_texture(glow::TEXTURE0);
             match src {
                 Source::Oes(t, st) => {
-                    gl.use_program(Some(self.oes));
+                    let Some(oes) = self.oes else { return };
+                    gl.use_program(Some(oes));
                     gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(t));
                     gl.uniform_matrix_4_f32_slice(self.oes_u_st.as_ref(), false, st);
                     gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -251,7 +256,9 @@ impl Copier {
 
     pub(crate) unsafe fn delete(&self, gl: &glow::Context) {
         unsafe {
-            gl.delete_program(self.oes);
+            if let Some(oes) = self.oes {
+                gl.delete_program(oes);
+            }
             gl.delete_program(self.tex);
         }
     }
@@ -301,10 +308,12 @@ pub struct Anime4k {
 }
 
 pub(crate) unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<glow::Program, String> {
+    let vs = crate::adapt_glsl(gl, vs);
+    let fs = crate::adapt_glsl(gl, fs);
     unsafe {
         let prog = gl.create_program()?;
         let mut shaders = Vec::new();
-        for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
+        for (kind, src) in [(glow::VERTEX_SHADER, vs.as_ref()), (glow::FRAGMENT_SHADER, fs.as_ref())] {
             let sh = gl.create_shader(kind)?;
             gl.shader_source(sh, src);
             gl.compile_shader(sh);
@@ -335,9 +344,11 @@ impl Anime4k {
     /// The fast chain for phones: Restore (S) then Upscale x2 (S). Fails when the
     /// device cannot draw into half-float textures or a shader does not compile.
     pub fn new(gl: &glow::Context) -> Result<Anime4k, String> {
-        let exts = gl.supported_extensions();
-        if !exts.contains("GL_EXT_color_buffer_half_float") && !exts.contains("GL_EXT_color_buffer_float") {
-            return Err("this GPU cannot draw into half-float textures".into());
+        if crate::is_gles(gl) {
+            let exts = gl.supported_extensions();
+            if !exts.contains("GL_EXT_color_buffer_half_float") && !exts.contains("GL_EXT_color_buffer_float") {
+                return Err("this GPU cannot draw into half-float textures".into());
+            }
         }
         let mut passes = parse_hooks(RESTORE_CNN_S)?;
         passes.extend(parse_hooks(UPSCALE_CNN_X2_S)?);
@@ -492,6 +503,19 @@ impl Anime4k {
         }
         self.main_size = (0, 0);
         self.result = None;
+    }
+
+    pub fn delete(mut self, gl: &glow::Context) {
+        self.clear(gl);
+        unsafe {
+            for g in self.gpu {
+                gl.delete_program(g.prog);
+            }
+            self.copier.delete(gl);
+            gl.delete_program(self.show_prog);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_framebuffer(self.fbo);
+        }
     }
 }
 

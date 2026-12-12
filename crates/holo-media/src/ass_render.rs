@@ -23,11 +23,35 @@ pub struct AssCompositor {
 
 impl AssCompositor {
     pub fn new() -> AssCompositor {
-        let load = |p: &str| std::fs::read(p).ok().and_then(|b| FontArc::try_from_vec(b).ok());
-        let fallback_regular = load("/system/fonts/Roboto-Regular.ttf")
-            .or_else(|| load("/system/fonts/DroidSans.ttf"));
-        let fallback_bold = load("/system/fonts/Roboto-Bold.ttf")
-            .or_else(|| load("/system/fonts/Roboto-Medium.ttf"))
+        let load = |p: &std::path::Path| std::fs::read(p).ok().and_then(|b| FontArc::try_from_vec(b).ok());
+        let mut reg_paths: Vec<std::path::PathBuf> = vec![
+            "/system/fonts/Roboto-Regular.ttf".into(),
+            "/system/fonts/DroidSans.ttf".into(),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+            "/usr/share/fonts/TTF/DejaVuSans.ttf".into(),
+            "/System/Library/Fonts/Supplemental/Arial.ttf".into(),
+        ];
+        let mut bold_paths: Vec<std::path::PathBuf> = vec![
+            "/system/fonts/Roboto-Bold.ttf".into(),
+            "/system/fonts/Roboto-Medium.ttf".into(),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".into(),
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf".into(),
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf".into(),
+        ];
+        if cfg!(windows) {
+            let win_fonts = std::env::var_os("WINDIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            reg_paths.insert(0, win_fonts.join("segoeui.ttf"));
+            reg_paths.insert(1, win_fonts.join("arial.ttf"));
+            bold_paths.insert(0, win_fonts.join("segoeuib.ttf"));
+            bold_paths.insert(1, win_fonts.join("arialbd.ttf"));
+        }
+        let fallback_regular = reg_paths.iter().find_map(|p| load(p));
+        let fallback_bold = bold_paths
+            .iter()
+            .find_map(|p| load(p))
             .or_else(|| fallback_regular.clone());
         AssCompositor {
             fallback_regular,
@@ -39,6 +63,19 @@ impl AssCompositor {
             last_key: 0,
             has_content: false,
         }
+    }
+
+    pub fn set_fallback_fonts(&mut self, regular: Option<Vec<u8>>, bold: Option<Vec<u8>>) {
+        let parse = |b: Option<Vec<u8>>| b.and_then(|v| FontArc::try_from_vec(v).ok());
+        if let Some(f) = parse(regular) {
+            self.fallback_regular = Some(f);
+        }
+        if let Some(f) = parse(bold) {
+            self.fallback_bold = Some(f);
+        } else if self.fallback_bold.is_none() {
+            self.fallback_bold = self.fallback_regular.clone();
+        }
+        self.last_key = 0;
     }
 
     pub fn clear_embedded_fonts(&mut self) {

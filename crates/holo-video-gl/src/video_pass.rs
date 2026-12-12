@@ -383,7 +383,7 @@ void main() {
 }"#;
 
 pub struct VideoPass {
-    vid_prog: glow::Program,
+    vid_prog: Option<glow::Program>,
     vid_u_rect: Option<glow::UniformLocation>,
     vid_u_screen: Option<glow::UniformLocation>,
     vid_u_st: Option<glow::UniformLocation>,
@@ -439,7 +439,11 @@ pub struct VideoPass {
 impl VideoPass {
     pub fn new(gl: &glow::Context) -> VideoPass {
         unsafe {
-            let vid_prog = compile_program(gl, VIDEO_VS, VIDEO_FS);
+            let vid_prog = if crate::has_oes_external(gl) {
+                Some(compile_program(gl, VIDEO_VS, VIDEO_FS))
+            } else {
+                None
+            };
             let sub_prog = compile_program(gl, SUB_VS, SUB_FS);
             let yuv8_prog = compile_program(gl, SUB_VS, YUV8_FS);
             let yuv10_prog = compile_program(gl, SUB_VS, YUV10_FS);
@@ -456,12 +460,16 @@ impl VideoPass {
             }
 
             let oes_tex = gl.create_texture().expect("oes_tex");
-            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(oes_tex));
-            gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            let oes_tex_raw = oes_tex.0.get();
+            let oes_tex_raw = if vid_prog.is_some() {
+                gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(oes_tex));
+                gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                gl.tex_parameter_i32(GL_TEXTURE_EXTERNAL_OES, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                oes_tex.0.get()
+            } else {
+                0
+            };
 
             let sub_tex = gl.create_texture().expect("sub_tex");
             gl.bind_texture(glow::TEXTURE_2D, Some(sub_tex));
@@ -499,9 +507,9 @@ impl VideoPass {
             }
 
             VideoPass {
-                vid_u_rect: gl.get_uniform_location(vid_prog, "u_rect"),
-                vid_u_screen: gl.get_uniform_location(vid_prog, "u_screen"),
-                vid_u_st: gl.get_uniform_location(vid_prog, "u_st"),
+                vid_u_rect: vid_prog.and_then(|p| gl.get_uniform_location(p, "u_rect")),
+                vid_u_screen: vid_prog.and_then(|p| gl.get_uniform_location(p, "u_screen")),
+                vid_u_st: vid_prog.and_then(|p| gl.get_uniform_location(p, "u_st")),
                 vid_prog,
                 oes_tex,
                 oes_tex_raw,
@@ -565,10 +573,13 @@ impl VideoPass {
         screen: (u32, u32),
         st_matrix: &[f32; 16],
     ) {
+        let Some(vid_prog) = self.vid_prog else {
+            return;
+        };
         unsafe {
             gl.viewport(0, 0, screen.0 as i32, screen.1 as i32);
             gl.disable(glow::BLEND);
-            gl.use_program(Some(self.vid_prog));
+            gl.use_program(Some(vid_prog));
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.oes_tex));
@@ -844,19 +855,41 @@ impl VideoPass {
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
     }
+
+    pub fn delete(self, gl: &glow::Context) {
+        unsafe {
+            if let Some(p) = self.vid_prog {
+                gl.delete_program(p);
+            }
+            gl.delete_program(self.sub_prog);
+            gl.delete_program(self.yuv8_prog);
+            gl.delete_program(self.yuv10_prog);
+            gl.delete_texture(self.oes_tex);
+            gl.delete_texture(self.sub_tex);
+            for t in self.yuv_tex {
+                gl.delete_texture(t);
+            }
+            for t in self.cdef_tex {
+                gl.delete_texture(t);
+            }
+            gl.delete_vertex_array(self.vao);
+        }
+    }
 }
 
 unsafe fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> glow::Program {
+    let vs_adapted = crate::adapt_glsl(gl, vs_src);
+    let fs_adapted = crate::adapt_glsl(gl, fs_src);
     unsafe {
         let p = gl.create_program().expect("program");
         let vs = gl.create_shader(glow::VERTEX_SHADER).expect("vs");
-        gl.shader_source(vs, vs_src);
+        gl.shader_source(vs, &vs_adapted);
         gl.compile_shader(vs);
         if !gl.get_shader_compile_status(vs) {
             log::error!("VideoPass VS error: {}", gl.get_shader_info_log(vs));
         }
         let fs = gl.create_shader(glow::FRAGMENT_SHADER).expect("fs");
-        gl.shader_source(fs, fs_src);
+        gl.shader_source(fs, &fs_adapted);
         gl.compile_shader(fs);
         if !gl.get_shader_compile_status(fs) {
             log::error!("VideoPass FS error: {}", gl.get_shader_info_log(fs));
