@@ -50,6 +50,15 @@ void main() {
     o = texture(u_tex, v_uv);
 }"#;
 
+const RGBA_OPAQUE_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() {
+    o = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}"#;
+
 const YUV8_FS: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
@@ -424,6 +433,10 @@ pub struct VideoPass {
     sub_tex: glow::Texture,
     sub_size: (u32, u32),
 
+    rgba_prog: glow::Program,
+    rgba_u_rect: Option<glow::UniformLocation>,
+    rgba_u_screen: Option<glow::UniformLocation>,
+
     // GPU-offloaded planar YUV8/YUV10->RGB + Fused Spec-Exact AV1 CDEF + Film Grain pipeline
     yuv8_prog: glow::Program,
     yuv8_u_rect: Option<glow::UniformLocation>,
@@ -453,6 +466,8 @@ pub struct VideoPass {
     yuv10_u_sample_shift: Option<glow::UniformLocation>,
 
     yuv_tex: [glow::Texture; 3],
+    pbo: [glow::Buffer; 6],
+    pbo_ring: usize,
     cdef_tex: [glow::Texture; 2], // [0]=Y meta RGBA8UI, [1]=UV meta RGBA8UI
     cdef_size: (u32, u32),
     yuv_apply_cdef: bool,
@@ -478,9 +493,15 @@ impl VideoPass {
                 None
             };
             let sub_prog = compile_program(gl, SUB_VS, SUB_FS);
+            let rgba_prog = compile_program(gl, SUB_VS, RGBA_OPAQUE_FS);
             let yuv8_prog = compile_program(gl, SUB_VS, YUV8_FS);
             let yuv10_prog = compile_program(gl, SUB_VS, YUV10_FS);
             let vao = gl.create_vertex_array().expect("vao");
+
+            for prog in [sub_prog, rgba_prog] {
+                gl.use_program(Some(prog));
+                gl.uniform_1_i32(gl.get_uniform_location(prog, "u_tex").as_ref(), 0);
+            }
 
             // Bind constant sampler units once for YUV8 and YUV10 shaders
             for prog in [yuv8_prog, yuv10_prog] {
@@ -515,6 +536,14 @@ impl VideoPass {
                 gl.create_texture().expect("yuv_y"),
                 gl.create_texture().expect("yuv_u"),
                 gl.create_texture().expect("yuv_v"),
+            ];
+            let pbo = [
+                gl.create_buffer().expect("pbo0"),
+                gl.create_buffer().expect("pbo1"),
+                gl.create_buffer().expect("pbo2"),
+                gl.create_buffer().expect("pbo3"),
+                gl.create_buffer().expect("pbo4"),
+                gl.create_buffer().expect("pbo5"),
             ];
             for t in yuv_tex {
                 gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -551,6 +580,9 @@ impl VideoPass {
                 sub_prog,
                 sub_tex,
                 sub_size: (0, 0),
+                rgba_u_rect: gl.get_uniform_location(rgba_prog, "u_rect"),
+                rgba_u_screen: gl.get_uniform_location(rgba_prog, "u_screen"),
+                rgba_prog,
                 yuv8_u_rect: gl.get_uniform_location(yuv8_prog, "u_rect"),
                 yuv8_u_screen: gl.get_uniform_location(yuv8_prog, "u_screen"),
                 yuv8_u_y_size: gl.get_uniform_location(yuv8_prog, "u_y_size"),
@@ -577,6 +609,8 @@ impl VideoPass {
                 yuv10_u_sample_shift: gl.get_uniform_location(yuv10_prog, "u_sample_shift"),
                 yuv10_prog,
                 yuv_tex,
+                pbo,
+                pbo_ring: 0,
                 cdef_tex,
                 cdef_size: (0, 0),
                 yuv_apply_cdef: false,
@@ -667,6 +701,7 @@ impl VideoPass {
         ];
 
         unsafe {
+            let pbo_base = self.pbo_ring * 3;
             for (idx, (pw, ph), stride_px, data) in planes {
                 upload_plane_tex(
                     gl,
@@ -679,9 +714,11 @@ impl VideoPass {
                     ty,
                     filter,
                     realloc,
+                    Some(self.pbo[pbo_base + idx]),
                     data,
                 );
             }
+            self.pbo_ring ^= 1;
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
 
             // Upload compact RGBA8UI CDEF metadata maps ONLY on non-reference frames
@@ -786,8 +823,10 @@ impl VideoPass {
         };
 
         unsafe {
-            upload_plane_tex(gl, self.yuv_tex[0], y_size, y_stride_px, y_align, y_ifmt, y_fmt, ty, filter, realloc, y_bytes);
-            upload_plane_tex(gl, self.yuv_tex[1], uv_size, uv_stride_px, uv_align, uv_ifmt, uv_fmt, ty, filter, realloc, uv_bytes);
+            let pbo_base = self.pbo_ring * 3;
+            upload_plane_tex(gl, self.yuv_tex[0], y_size, y_stride_px, y_align, y_ifmt, y_fmt, ty, filter, realloc, Some(self.pbo[pbo_base]), y_bytes);
+            upload_plane_tex(gl, self.yuv_tex[1], uv_size, uv_stride_px, uv_align, uv_ifmt, uv_fmt, ty, filter, realloc, Some(self.pbo[pbo_base + 1]), uv_bytes);
+            self.pbo_ring ^= 1;
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -932,6 +971,23 @@ impl VideoPass {
         self.sub_size = (0, 0);
     }
 
+    /// Draws an opaque RGB/RGBA 2D texture (for example a WGL_NV_DX_interop2 D3D11 surface)
+    /// into the current framebuffer, forcing output alpha to `1.0`.
+    pub fn draw_rgba_tex(&self, gl: &glow::Context, tex: glow::Texture, rect: (f32, f32, f32, f32), screen: (u32, u32)) {
+        unsafe {
+            gl.viewport(0, 0, screen.0 as i32, screen.1 as i32);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.rgba_prog));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.uniform_4_f32(self.rgba_u_rect.as_ref(), rect.0, rect.1, rect.2, rect.3);
+            gl.uniform_2_f32(self.rgba_u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
     pub fn draw_subtitle(&self, gl: &glow::Context, rect: (f32, f32, f32, f32), screen: (u32, u32)) {
         if self.sub_size.0 == 0 || self.sub_size.1 == 0 {
             return;
@@ -957,12 +1013,16 @@ impl VideoPass {
                 gl.delete_program(p);
             }
             gl.delete_program(self.sub_prog);
+            gl.delete_program(self.rgba_prog);
             gl.delete_program(self.yuv8_prog);
             gl.delete_program(self.yuv10_prog);
             gl.delete_texture(self.oes_tex);
             gl.delete_texture(self.sub_tex);
             for t in self.yuv_tex {
                 gl.delete_texture(t);
+            }
+            for b in self.pbo {
+                gl.delete_buffer(b);
             }
             for t in self.cdef_tex {
                 gl.delete_texture(t);
@@ -972,6 +1032,7 @@ impl VideoPass {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn upload_plane_tex(
     gl: &glow::Context,
     tex: glow::Texture,
@@ -983,6 +1044,7 @@ unsafe fn upload_plane_tex(
     ty: u32,
     filter: i32,
     realloc: bool,
+    pbo: Option<glow::Buffer>,
     data: &[u8],
 ) {
     unsafe {
@@ -1003,6 +1065,21 @@ unsafe fn upload_plane_tex(
                 ty,
                 glow::PixelUnpackData::Slice(Some(data)),
             );
+        } else if let Some(buf) = pbo {
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buf));
+            gl.buffer_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, data, glow::STREAM_DRAW);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                size.0 as i32,
+                size.1 as i32,
+                fmt,
+                ty,
+                glow::PixelUnpackData::BufferOffset(0),
+            );
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
         } else {
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
