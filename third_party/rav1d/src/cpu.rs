@@ -171,15 +171,17 @@ impl CpuFlags {
             }
         }
 
+        // 32-bit ARM: runtime detection needs an unstable feature, so the build's own target
+        // features decide (stable Rust builds this way; the C/asm paths are off in our builds).
         #[cfg(target_arch = "arm")]
         {
-            if std::arch::is_arm_feature_detected!("neon") {
+            if cfg!(target_feature = "neon") {
                 flags |= Self::NEON;
             }
-            if std::arch::is_arm_feature_detected!("dotprod") {
+            if cfg!(target_feature = "dotprod") {
                 flags |= Self::DOTPROD;
             }
-            if std::arch::is_arm_feature_detected!("i8mm") {
+            if cfg!(target_feature = "i8mm") {
                 flags |= Self::I8MM;
             }
         }
